@@ -295,6 +295,8 @@ class APIServerAdapter(BasePlatformAdapter):
         self._host: str = extra.get("host", os.getenv("API_SERVER_HOST", DEFAULT_HOST))
         self._port: int = int(extra.get("port", os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))))
         self._api_key: str = extra.get("key", os.getenv("API_SERVER_KEY", ""))
+        self._model_name: str = str(extra.get("model_name", os.getenv("API_SERVER_MODEL_NAME", "hermes-agent")) or "hermes-agent").strip()
+        self._advertised_model_names: List[str] = self._resolve_advertised_model_names(extra)
         self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
             extra.get("cors_origins", os.getenv("API_SERVER_CORS_ORIGINS", "")),
         )
@@ -322,6 +324,60 @@ class APIServerAdapter(BasePlatformAdapter):
             items = [str(value)]
 
         return tuple(str(item).strip() for item in items if str(item).strip())
+
+    @staticmethod
+    def _parse_model_names(value: Any) -> List[str]:
+        if not value:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return []
+            if cleaned.startswith("["):
+                try:
+                    parsed = json.loads(cleaned)
+                    values = parsed if isinstance(parsed, list) else [cleaned]
+                except Exception:
+                    values = cleaned.split(",")
+            else:
+                values = cleaned.split(",")
+        elif isinstance(value, (list, tuple, set)):
+            values = list(value)
+        else:
+            values = [str(value)]
+        result: List[str] = []
+        for item in values:
+            model = str(item or "").strip()
+            if model and model not in result:
+                result.append(model)
+        return result
+
+    def _resolve_advertised_model_names(self, extra: Dict[str, Any]) -> List[str]:
+        configured: List[str] = []
+        for key in ("model_names", "models", "allowed_models"):
+            configured.extend(self._parse_model_names(extra.get(key)))
+        for env_name in ("API_SERVER_MODEL_NAMES", "HERMES_ADVERTISED_MODELS", "HERMES_ALLOWED_MODELS"):
+            configured.extend(self._parse_model_names(os.getenv(env_name, "")))
+        result: List[str] = []
+        for model in [self._model_name, *configured]:
+            if model and model not in result:
+                result.append(model)
+        return result or [self._model_name]
+
+    def _request_model_name(self, body: Dict[str, Any]) -> str:
+        requested = str(body.get("model") or "").strip()
+        return requested or self._model_name
+
+    def _model_allowed_error(self, model_name: str) -> Optional["web.Response"]:
+        if model_name in self._advertised_model_names:
+            return None
+        return web.json_response(
+            _openai_error(
+                f"Model is not advertised by this Hermes runtime: {model_name}",
+                code="model_not_available",
+            ),
+            status=400,
+        )
 
     def _cors_headers_for_origin(self, origin: str) -> Optional[Dict[str, str]]:
         """Return CORS headers for an allowed browser origin."""
@@ -404,6 +460,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self,
         ephemeral_system_prompt: Optional[str] = None,
         session_id: Optional[str] = None,
+        model_override: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
     ) -> Any:
@@ -421,6 +478,14 @@ class APIServerAdapter(BasePlatformAdapter):
 
         runtime_kwargs = _resolve_runtime_agent_kwargs()
         model = _resolve_gateway_model()
+        requested_model = str(model_override or "").strip()
+        if requested_model:
+            logger.info(
+                "API server request model override: config_model=%s request_model=%s",
+                model,
+                requested_model,
+            )
+            model = requested_model
 
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
@@ -458,7 +523,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({"status": "ok", "platform": "hermes-agent"})
 
     async def _handle_models(self, request: "web.Request") -> "web.Response":
-        """GET /v1/models — return hermes-agent as an available model."""
+        """GET /v1/models — return the models this Hermes API server accepts."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -467,14 +532,15 @@ class APIServerAdapter(BasePlatformAdapter):
             "object": "list",
             "data": [
                 {
-                    "id": "hermes-agent",
+                    "id": model_name,
                     "object": "model",
                     "created": int(time.time()),
                     "owned_by": "hermes",
                     "permission": [],
-                    "root": "hermes-agent",
+                    "root": model_name,
                     "parent": None,
                 }
+                for model_name in self._advertised_model_names
             ],
         })
 
@@ -496,6 +562,11 @@ class APIServerAdapter(BasePlatformAdapter):
                 {"error": {"message": "Missing or invalid 'messages' field", "type": "invalid_request_error"}},
                 status=400,
             )
+
+        model_name = self._request_model_name(body)
+        model_err = self._model_allowed_error(model_name)
+        if model_err is not None:
+            return model_err
 
         stream = body.get("stream", False)
 
@@ -545,7 +616,6 @@ class APIServerAdapter(BasePlatformAdapter):
             # history already set from request body above
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
-        model_name = body.get("model", "hermes-agent")
         created = int(time.time())
 
         if stream:
@@ -580,6 +650,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation_history=history,
                 ephemeral_system_prompt=system_prompt,
                 session_id=session_id,
+                model_override=model_name,
                 stream_delta_callback=_on_delta,
                 tool_progress_callback=_on_tool_progress,
                 agent_ref=agent_ref,
@@ -597,6 +668,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation_history=history,
                 ephemeral_system_prompt=system_prompt,
                 session_id=session_id,
+                model_override=model_name,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -839,6 +911,11 @@ class APIServerAdapter(BasePlatformAdapter):
         if body.get("truncation") == "auto" and len(conversation_history) > 100:
             conversation_history = conversation_history[-100:]
 
+        model_name = self._request_model_name(body)
+        model_err = self._model_allowed_error(model_name)
+        if model_err is not None:
+            return model_err
+
         # Run the agent (with Idempotency-Key support)
         session_id = str(uuid.uuid4())
 
@@ -848,6 +925,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation_history=conversation_history,
                 ephemeral_system_prompt=instructions,
                 session_id=session_id,
+                model_override=model_name,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -900,7 +978,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "object": "response",
             "status": "completed",
             "created_at": created_at,
-            "model": body.get("model", "hermes-agent"),
+            "model": model_name,
             "output": output_items,
             "usage": {
                 "input_tokens": usage.get("input_tokens", 0),
@@ -1266,6 +1344,7 @@ class APIServerAdapter(BasePlatformAdapter):
         conversation_history: List[Dict[str, str]],
         ephemeral_system_prompt: Optional[str] = None,
         session_id: Optional[str] = None,
+        model_override: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
         agent_ref: Optional[list] = None,
@@ -1287,6 +1366,7 @@ class APIServerAdapter(BasePlatformAdapter):
             agent = self._create_agent(
                 ephemeral_system_prompt=ephemeral_system_prompt,
                 session_id=session_id,
+                model_override=model_override,
                 stream_delta_callback=stream_delta_callback,
                 tool_progress_callback=tool_progress_callback,
             )
@@ -1371,6 +1451,11 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception:
             return web.json_response(_openai_error("Invalid JSON"), status=400)
 
+        model_name = self._request_model_name(body)
+        model_err = self._model_allowed_error(model_name)
+        if model_err is not None:
+            return model_err
+
         raw_input = body.get("input")
         if not raw_input:
             return web.json_response(_openai_error("Missing 'input' field"), status=400)
@@ -1419,6 +1504,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent = self._create_agent(
                     ephemeral_system_prompt=ephemeral_system_prompt,
                     session_id=session_id,
+                    model_override=model_name,
                     stream_delta_callback=_text_cb,
                     tool_progress_callback=event_cb,
                 )
@@ -1441,6 +1527,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "run_id": run_id,
                     "timestamp": time.time(),
                     "output": final_response,
+                    "model": model_name,
                     "usage": usage,
                 })
             except Exception as exc:
